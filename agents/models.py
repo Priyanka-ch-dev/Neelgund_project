@@ -3,7 +3,7 @@ from django.utils import timezone
 from auth_api.models import CustomUser
 from admin_part.models import RealEstateProject, PlotInventory
 from admin_part.models import ProjectPaymentPhase
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 import re
 from django.db.models.signals import post_save
 from django.dispatch import receiver
@@ -38,7 +38,7 @@ class Lead(PersonBase):
     projects = models.ManyToManyField(
         RealEstateProject,
         through='LeadProject',
-        related_name='leads',blank=True, null=True
+        related_name='leads',blank=True
     )
 
     status = models.CharField(max_length=30, choices=STATUS_CHOICES, default='not_contacted')
@@ -348,13 +348,22 @@ def parse_price(price_str):
     if not price_str:
         return Decimal('0')
     
-    s = str(price_str).strip().lower().replace(',', '')
-    match = re.match(r'^(\d+(\.\d+)?)([a-z]*)$', s)
+    s = str(price_str).strip().lower().replace(',', '').replace(' ', '')
+    # Skip leading non-digits (e.g., "Rs. ", "₹")
+    first_digit = re.search(r'\d', s)
+    if not first_digit:
+        return Decimal('0')
+    s = s[first_digit.start():]
+
+    match = re.match(r'^([\d.]+)([a-z]*).*$', s)
     if not match:
         return Decimal('0')
 
-    amount = Decimal(match.group(1))
-    unit = match.group(3)
+    try:
+        amount = Decimal(match.group(1))
+    except (InvalidOperation, ValueError):
+        return Decimal('0')
+    unit = match.group(2)
 
     if unit in ['k', 'k.']:        # Thousands
         return amount * Decimal('1000')

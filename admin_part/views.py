@@ -26,7 +26,7 @@ from django.utils import timezone
 from pytz import timezone as pytz_timezone
 from agents.models import LeadPlotPayment,LeadPlotAssignment,CommissionWithdrawal,Customer,LeadProject
 from decimal import Decimal, ROUND_HALF_UP
-from agents.models import AgentCommission
+from agents.models import AgentCommission, parse_price
 from .utils import login_required_nocache   
 from django.db.models import Prefetch
 import logging
@@ -938,8 +938,6 @@ def update_negotiated_amount(request, assignment_id):
     except Exception as e:
         return JsonResponse({"message": str(e)}, status=500)
 
-
-
 @login_required_nocache
 def lead_plot_detail(request, assignment_id):
     assignment = get_object_or_404(LeadPlotAssignment, id=assignment_id)
@@ -949,72 +947,49 @@ def lead_plot_detail(request, assignment_id):
     
     # Filter phases based on payment method
     if payment_method == 'full_payment':
-        # For full payment, show only phases marked as full_payment
         phases = ProjectPaymentPhase.objects.filter(
             project=project,
             payment_type='full_payment'
         ).order_by('order')
     else:
-        # For phase wise, show all phase wise payment phases
         phases = ProjectPaymentPhase.objects.filter(
             project=project,
             payment_type='phase_wise'
         ).order_by('order')
 
-    # --- Helper: Parse price strings like "80L", "1Cr", "50K"
-    def parse_price(price_str):
-        price_str = str(price_str).lower().strip()
-        try:
-            if 'cr' in price_str:
-                return Decimal(price_str.replace('cr', '').strip()) * 10000000
-            elif 'l' in price_str:
-                return Decimal(price_str.replace('l', '').strip()) * 100000
-            elif 'k' in price_str:
-                return Decimal(price_str.replace('k', '').strip()) * 1000
-            return Decimal(price_str)
-        except Exception:
-            return Decimal(0)
-
     plot_price = parse_price(assignment.plot.price)
-    
-    # Use negotiated price if available and negotiated is true
     if assignment.is_negotiated and assignment.negotiated_price:
         plot_price = parse_price(assignment.negotiated_price)
+    
+    # Safety fallback to decimal value field if string parsing failed
+    if plot_price == 0 and assignment.is_negotiated and assignment.negotiated_price_value:
+        plot_price = assignment.negotiated_price_value
+    
+    if plot_price == 0:
+        messages.warning(request, "Warning: Plot price could not be determined. Please check the price format (e.g., 80L, 1Cr).")
 
-    # --- Handle POST (Form Submission)
+    # Handle POST
     if request.method == 'POST':
-        # ✅ Check if payment method is being changed
         new_payment_method = request.POST.get('payment_method_change_only') or request.POST.get('payment_method')
         
-        if new_payment_method and new_payment_method in ['phase_wise', 'full_payment']:
-            # Update the assignment's payment method
+        # Only redirect if the method is EXPLICITLY being changed to something DIFFERENT
+        if new_payment_method and new_payment_method in ['phase_wise', 'full_payment'] and new_payment_method != payment_method:
             assignment.payment_method = new_payment_method
             assignment.save()
-            payment_method = new_payment_method
-            
-            # Reload phases based on new payment method
-            if payment_method == 'full_payment':
-                phases = ProjectPaymentPhase.objects.filter(
-                    project=project,
-                    payment_type='full_payment'
-                ).order_by('order')
-            else:
-                phases = ProjectPaymentPhase.objects.filter(
-                    project=project,
-                    payment_type='phase_wise'
-                ).order_by('order')
-            
-            messages.success(request, f"Payment method changed to {'Full Payment' if payment_method == 'full_payment' else 'Phase Wise Payment'}!")
+            messages.success(request, f"Payment method changed to {'Full Payment' if new_payment_method == 'full_payment' else 'Phase Wise Payment'}!")
             return redirect('lead_plot_detail', assignment_id=assignment.id)
         
         try:
             with transaction.atomic():
                 for phase in phases:
-                    amount_paid = (plot_price * phase.payment_percentage / Decimal(100)).quantize(Decimal('0.01'))
                     remarks = request.POST.get(f'remarks_{phase.id}')
                     paid_value = request.POST.get(f'paid_{phase.id}') == 'on'
                     bill_number = request.POST.get(f'bill_number_{phase.id}', '').strip()
 
+                    if paid_value:
+                        amount_paid = (plot_price * phase.payment_percentage / Decimal(100)).quantize(Decimal('0.01'))
+                    else:
+                        amount_paid = Decimal('0.00')
 
                     payment, created = LeadPlotPayment.objects.get_or_create(
                         lead_plot=assignment,
@@ -1033,52 +1008,50 @@ def lead_plot_detail(request, assignment_id):
         except Exception as e:
             messages.error(request, f"Error updating payments: {str(e)}")
 
-    # --- Existing payments
-    existing_payments = {p.phase_id: p for p in assignment.payments.all()}
+    # Fetch and Attach Payments
+    payments = LeadPlotPayment.objects.filter(lead_plot=assignment)
+    payment_map = {p.phase_id: p for p in payments}
+    
+    for phase in phases:
+        phase.payment = payment_map.get(phase.id)
 
-    # --- Totals
-    total_paid = sum(p.amount_paid for p in existing_payments.values() if p.paid)
+    # Totals
+    total_paid = sum(p.amount_paid for p in payments if p.paid)
     total_balance = plot_price - total_paid
 
-    # --- Current project phase (if any)
+    # Current project phase
     current_phase = project.current_phase
 
-    # --- Calculate next payment logic
+    # Next payment logic
     next_payment_balance = Decimal(0)
     next_unpaid_phases = []
 
     if current_phase:
         current_order = current_phase.order
-        # Include all phases <= current_phase.order (because they are part of work done so far)
-        # but only if they are unpaid
         for phase in phases:
-            payment = existing_payments.get(phase.id)
+            payment = phase.payment
             if phase.order <= current_order and (not payment or not payment.paid):
                 phase_amount = (plot_price * phase.payment_percentage / Decimal(100)).quantize(Decimal('0.01'))
                 next_payment_balance += phase_amount
                 next_unpaid_phases.append(phase)
     else:
-        # If no current phase, just take the first unpaid phase
         for phase in phases:
-            payment = existing_payments.get(phase.id)
+            payment = phase.payment
             if not payment or not payment.paid:
                 phase_amount = (plot_price * phase.payment_percentage / Decimal(100)).quantize(Decimal('0.01'))
                 next_payment_balance += phase_amount
                 next_unpaid_phases.append(phase)
                 break
 
-    # --- Optional: Get first unpaid phase (for UI)
     next_phase = next_unpaid_phases[0] if next_unpaid_phases else None
 
-    # --- Phase balance dictionary (for table)
+    # Phase balance dictionary (0 if paid, phase amount if unpaid)
     phase_balance_dict = {
-        phase.id: (plot_price * phase.payment_percentage / Decimal(100)).quantize(Decimal('0.01'))
+        phase.id: Decimal('0.00') if (phase.payment and phase.payment.paid) else (plot_price * phase.payment_percentage / Decimal(100)).quantize(Decimal('0.01'))
         for phase in phases
     }
 
-    # ✅ Check if any payments have been made (paid = True)
-    # If yes, don't allow changing payment method
-    any_payment_made = any(p.paid for p in existing_payments.values())
+    any_payment_made = any(p.paid for p in payments)
     can_change_payment_method = not any_payment_made
 
     context = {
@@ -1087,18 +1060,17 @@ def lead_plot_detail(request, assignment_id):
         'project': project,
         'phases': phases,
         'plot_price': plot_price,
-        'existing_payments': existing_payments,
         'total_paid': total_paid,
         'total_balance': total_balance,
         'next_phase': next_phase,
-        'next_payment_balance': next_payment_balance,  # ✅ total of unpaid phases <= current phase
+        'next_payment_balance': next_payment_balance,
         'phase_balance_dict': phase_balance_dict,
         'current_phase': current_phase,
         'payment_method': payment_method,
         'can_change_payment_method': can_change_payment_method,
     }
 
-    return render(request, 'lead_plot_detail.html', context)    
+    return render(request, 'lead_plot_detail.html', context)
 
 
 @login_required_nocache

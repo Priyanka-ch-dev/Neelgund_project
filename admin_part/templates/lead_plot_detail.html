@@ -121,6 +121,7 @@
                 <th>Type</th>
                 <th>Payment %</th>
                 <th>Auto Amount (₹)</th>
+                <th>Paid Amount (₹)</th>
                 <th>Due</th>
                 <th>Remarks</th>
                 <th>Bill Number</th>
@@ -130,8 +131,8 @@
             </thead>
             <tbody>
               {% for phase in phases %}
-              {% with existing_payments|get_item:phase.id as payment %}
-              <tr class="{% if payment and payment.paid %}table-success opacity-50{% endif %}">
+              {% with payment=phase.payment %}
+              <tr class="{% if payment and payment.paid %}table-success fw-bold{% endif %}">
                 <td>
                   <strong>{{ phase.activity }}</strong>
                   {% if payment and payment.paid %}<i class="bi bi-check-circle text-success ms-2"></i>{% endif %}
@@ -142,10 +143,13 @@
                   </span>
                 </td>
                 <td>{{ phase.payment_percentage }}%</td>
-                <td>
+                <td class="phase-auto-amount" data-percentage="{{ phase.payment_percentage }}">
                   {% with calc=plot_price|mul:phase.payment_percentage|div:100 %}
-                    ₹{{ calc|floatformat:2 }}
+                    ₹<span class="auto-amount-val">{{ calc|floatformat:2 }}</span>
                   {% endwith %}
+                </td>
+                <td class="text-success fw-bold phase-paid-cell">
+                  ₹<span class="phase-paid-amount">{% if payment and payment.paid %}{{ payment.amount_paid|floatformat:2 }}{% else %}0.00{% endif %}</span>
                 </td>
                 <td>{{ phase.get_due_display }}</td>
                 <td>
@@ -165,10 +169,12 @@
                 <td class="text-center">
                   <input type="checkbox" 
                          name="paid_{{ phase.id }}" 
+                         class="phase-checkbox"
+                         data-phase-id="{{ phase.id }}"
                          {% if payment and payment.paid %}checked{% endif %}>
                 </td>
-                <td class="text-end">
-                  ₹{{ phase_balance_dict|get_item:phase.id|floatformat:2 }}
+                <td class="text-end fw-bold phase-balance-cell {% if phase_balance_dict|get_item:phase.id > 0 %}text-danger{% else %}text-muted{% endif %}">
+                  ₹<span class="phase-balance-amount">{{ phase_balance_dict|get_item:phase.id|floatformat:2 }}</span>
                 </td>
               </tr>
               {% endwith %}
@@ -183,7 +189,7 @@
            <tfoot class="table-light">
   {% if next_phase %}
 <tr>
-  <th colspan="8" class="text-end">
+  <th colspan="9" class="text-end">
     Next Payment ({{ next_phase.activity }})
     {% if current_phase %}
       <small class="text-muted">[Current Phase: {{ current_phase.activity }}]</small>
@@ -192,13 +198,17 @@
   <th class="text-success">₹{{ next_payment_balance|floatformat:2 }}</th>
 </tr>
 {% endif %}
-  <tr>
-    <th colspan="8" class="text-end">Total Paid</th>
-    <th class="text-primary">₹{{ total_paid|floatformat:2 }}</th>
+  <tr class="table-info">
+    <th colspan="9" class="text-end">Total Plot Price</th>
+    <th class="text-dark fw-bold">₹<span id="total-plot-price">{{ plot_price|floatformat:2 }}</span></th>
   </tr>
   <tr>
-    <th colspan="8" class="text-end">Total Balance</th>
-    <th class="text-danger">₹{{ total_balance|floatformat:2 }}</th>
+    <th colspan="9" class="text-end">Total Paid</th>
+    <th class="text-primary">₹<span id="total-paid-display">{{ total_paid|floatformat:2 }}</span></th>
+  </tr>
+  <tr>
+    <th colspan="9" class="text-end">Total Balance</th>
+    <th class="text-danger">₹<span id="total-balance-display">{{ total_balance|floatformat:2 }}</span></th>
   </tr>
 </tfoot>
 
@@ -277,6 +287,50 @@
       // No change needed
     }
   }
+
+  // Dynamic Calculations
+  document.addEventListener('DOMContentLoaded', function() {
+    const checkboxes = document.querySelectorAll('.phase-checkbox');
+    const plotPrice = parseFloat("{{ plot_price }}") || 0;
+    const totalPaidDisplay = document.getElementById('total-paid-display');
+    const totalBalanceDisplay = document.getElementById('total-balance-display');
+
+    checkboxes.forEach(checkbox => {
+      checkbox.addEventListener('change', function() {
+        const row = this.closest('tr');
+        const percentage = parseFloat(row.querySelector('.phase-auto-amount').dataset.percentage);
+        const autoAmount = (plotPrice * percentage / 100);
+        
+        const paidAmountSpan = row.querySelector('.phase-paid-amount');
+        const balanceAmountSpan = row.querySelector('.phase-balance-amount');
+        const balanceCell = row.querySelector('.phase-balance-cell');
+
+        if (this.checked) {
+          paidAmountSpan.textContent = autoAmount.toFixed(2);
+          balanceAmountSpan.textContent = "0.00";
+          balanceCell.classList.remove('text-danger');
+          balanceCell.classList.add('text-muted');
+          row.classList.add('table-success', 'fw-bold');
+        } else {
+          paidAmountSpan.textContent = "0.00";
+          balanceAmountSpan.textContent = autoAmount.toFixed(2);
+          balanceCell.classList.remove('text-muted');
+          balanceCell.classList.add('text-danger');
+          row.classList.remove('table-success', 'fw-bold');
+        }
+
+        // Recalculate Totals
+        let totalPaid = 0;
+        document.querySelectorAll('.phase-paid-amount').forEach(span => {
+          totalPaid += parseFloat(span.textContent) || 0;
+        });
+
+        totalPaidDisplay.textContent = totalPaid.toFixed(2);
+        totalBalanceDisplay.textContent = (plotPrice - totalPaid).toFixed(2);
+      });
+    });
+  });
 </script>
+
 
 {% endblock %}
